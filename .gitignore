@@ -1,0 +1,40 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*.so
+
+# Virtual environments
+.venv/
+env/
+venv/
+ENV/
+env.bak/
+*.egg-info/
+
+# Docker
+*.log
+*.pid
+*.seed
+*.pid.lock
+
+# Output HLS segments and playlists
+output/*
+!output/.gitkeep
+
+# Env files
+.env
+
+# Development
+dev.txt
+
+# Media / samples
+sample.mp4
+
+# VSCode & other editor files
+.vscode/
+.idea/
+*.swp
+
+# System files
+.DS_Store
+Thumbs.db
