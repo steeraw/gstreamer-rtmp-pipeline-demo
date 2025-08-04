@@ -19,6 +19,22 @@ renditions = {
     "360p":  {"width": 640,  "height": 360,  "bitrate": 800,  "framerate": 30},
 }
 
+
+def generate_master_playlist():
+    lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
+    for name, config in renditions.items():
+        bitrate = config["bitrate"] * 1000
+        resolution = f'{config["width"]}x{config["height"]}'
+        lines.append(f"#EXT-X-STREAM-INF:BANDWIDTH={bitrate},RESOLUTION={resolution}")
+        lines.append(f"{name}/{name}.m3u8")
+    
+    master_path = os.path.join(OUTPUT_DIR, "master.m3u8")
+    with open(master_path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    
+    print("📄 Static master.m3u8 written.")
+
+
 def clear_output():
     if not os.path.exists(OUTPUT_DIR):
         os.makedirs(OUTPUT_DIR)
@@ -33,7 +49,8 @@ def clear_output():
             print(f"Failed to delete {path}. Reason: {e}")
     for res in renditions:
         os.makedirs(os.path.join(OUTPUT_DIR, res), exist_ok=True)
-    print(f"Cleared output directory: {OUTPUT_DIR}")
+    generate_master_playlist()
+    print(f"Output directory cleared and master playlist generated at {OUTPUT_DIR}/master.m3u8")
 
 def on_flv_pad_added(demux, pad, pipeline):
     caps_str = pad.get_current_caps().to_string()
@@ -90,8 +107,8 @@ def on_video_pad_added(decodebin, pad, pipeline):
         encoder.set_property("speed-preset", "superfast")
         encoder.set_property("tune", "zerolatency")
 
-        sink.set_property("playlist-location", f"{OUTPUT_DIR}/{res}/video.m3u8")
-        sink.set_property("location", f"{OUTPUT_DIR}/{res}/segment_video_%05d.ts")
+        sink.set_property("playlist-location", f"{OUTPUT_DIR}/{res}/{res}.m3u8")
+        sink.set_property("location", f"{OUTPUT_DIR}/{res}/segment_{res}_%05d.ts")
         sink.set_property("target-duration", 4)
         sink.set_property("max-files", 5)
 
