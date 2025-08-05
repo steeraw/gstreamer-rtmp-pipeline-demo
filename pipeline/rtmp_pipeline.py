@@ -32,7 +32,7 @@ def generate_master_playlist():
     with open(master_path, "w") as f:
         f.write("\n".join(lines) + "\n")
     
-    print("📄 Static master.m3u8 written.")
+    print("Static master.m3u8 written.")
 
 
 def clear_output():
@@ -52,6 +52,53 @@ def clear_output():
     generate_master_playlist()
     print(f"Output directory cleared and master playlist generated at {OUTPUT_DIR}/master.m3u8")
 
+def on_audio_pad_added(decodebin, pad, pipeline):
+    print(f"audio decodebin pad-added: {pad.query_caps(None).to_string()}")
+
+    # Create audio elements
+    audioconvert = Gst.ElementFactory.make("audioconvert", None)
+    audioresample = Gst.ElementFactory.make("audioresample", None)
+    encoder = Gst.ElementFactory.make("voaacenc", None)
+    aacparse = Gst.ElementFactory.make("aacparse", "audio-aacparse")
+    tee = Gst.ElementFactory.make("tee", "audio-tee")
+
+    if not all([audioconvert, audioresample, encoder, aacparse, tee]):
+        print("Failed to create one or more audio elements")
+        return
+
+    # Add to pipeline
+    for el in [audioconvert, audioresample, encoder, aacparse, tee]:
+        pipeline.add(el)
+        el.sync_state_with_parent()
+
+    # Link elements
+    if pad.link(audioconvert.get_static_pad("sink")) != Gst.PadLinkReturn.OK:
+        print("Failed to link decodebin pad to audioconvert")
+        return
+
+    audioconvert.link(audioresample)
+    audioresample.link(encoder)
+    encoder.link(aacparse)
+    aacparse.link(tee)
+
+    # Temporary fakesink to prevent pipeline crash before hlssink2 is connected
+    fake_audio_queue = Gst.ElementFactory.make("queue", "audio-fake-queue")
+    fake_sink = Gst.ElementFactory.make("fakesink", "audio-fake-sink")
+    pipeline.add(fake_audio_queue)
+    pipeline.add(fake_sink)
+    fake_audio_queue.sync_state_with_parent()
+    fake_sink.sync_state_with_parent()
+
+    audio_tee_pad = tee.get_request_pad("src_%u")
+    fake_queue_pad = fake_audio_queue.get_static_pad("sink")
+    audio_tee_pad.link(fake_queue_pad)
+    fake_audio_queue.link(fake_sink)
+
+    # Store tee for later use in on_video_pad_added
+    pipeline.audio_tee = tee
+
+
+
 def on_flv_pad_added(demux, pad, pipeline):
     caps_str = pad.get_current_caps().to_string()
     print(f"pad-added from demux: {caps_str}")
@@ -69,15 +116,20 @@ def on_flv_pad_added(demux, pad, pipeline):
         queue.link(decode)
 
     elif "audio" in caps_str:
-        fakesink = Gst.ElementFactory.make("fakesink", "audio-fakesink")
-        pipeline.add(fakesink)
-        fakesink.sync_state_with_parent()
-        pad.link(fakesink.get_static_pad("sink"))
-        print("Linked audio pad to fakesink (temporary)")
+        queue = Gst.ElementFactory.make("queue", "audio-queue")
+        decode = Gst.ElementFactory.make("decodebin", "audio-decodebin")
+        decode.connect("pad-added", on_audio_pad_added, pipeline)
+
+        for el in [queue, decode]:
+            pipeline.add(el)
+            el.sync_state_with_parent()
+
+        pad.link(queue.get_static_pad("sink"))
+        queue.link(decode)
 
 def on_video_pad_added(decodebin, pad, pipeline):
     print(f"decodebin pad-added: {pad.query_caps(None).to_string()}")
-    
+
     tee = Gst.ElementFactory.make("tee", "tee")
     pipeline.add(tee)
     tee.sync_state_with_parent()
@@ -91,34 +143,47 @@ def on_video_pad_added(decodebin, pad, pipeline):
         return
 
     for res, config in renditions.items():
-        q = Gst.ElementFactory.make("queue", None)
+        print(f"Setting up rendition: {res}")
+
+        # Create elements
+        q = Gst.ElementFactory.make("queue", f"video-queue-{res}")
         videoconvert = Gst.ElementFactory.make("videoconvert", None)
         scale = Gst.ElementFactory.make("videoscale", None)
         capsfilter = Gst.ElementFactory.make("capsfilter", None)
         encoder = Gst.ElementFactory.make("x264enc", None)
         sink = Gst.ElementFactory.make("hlssink2", f"hls-sink-video-{res}")
+        audio_queue = Gst.ElementFactory.make("queue", f"audio-queue-{res}")
 
+        if not all([q, videoconvert, scale, capsfilter, encoder, sink, audio_queue]):
+            print(f"Failed to create some elements for {res}")
+            return
+
+        # Set caps
         caps = Gst.Caps.from_string(
             f"video/x-raw,width={config['width']},height={config['height']}"
         )
         capsfilter.set_property("caps", caps)
 
+        # Encoder settings
         encoder.set_property("bitrate", config["bitrate"])
         encoder.set_property("speed-preset", "superfast")
         encoder.set_property("tune", "zerolatency")
 
+        # HLS sink settings
         sink.set_property("playlist-location", f"{OUTPUT_DIR}/{res}/{res}.m3u8")
         sink.set_property("location", f"{OUTPUT_DIR}/{res}/segment_{res}_%05d.ts")
         sink.set_property("target-duration", 4)
         sink.set_property("max-files", 5)
 
-        for el in [q, videoconvert, scale, capsfilter, encoder, sink]:
+        # Add elements to pipeline
+        for el in [q, videoconvert, scale, capsfilter, encoder, sink, audio_queue]:
             if not el:
                 print(f"Failed to create element for {res}")
                 return
             pipeline.add(el)
             el.sync_state_with_parent()
 
+        # Link video part
         tee_pad = tee.get_request_pad("src_%u")
         if not tee_pad:
             print("Failed to get tee pad")
@@ -130,7 +195,24 @@ def on_video_pad_added(decodebin, pad, pipeline):
         videoconvert.link(scale)
         scale.link(capsfilter)
         capsfilter.link(encoder)
-        encoder.link(sink)
+
+        # Explicitly request and link pads for hlssink2
+        video_pad = encoder.get_static_pad("src")
+        hls_video_pad = sink.get_request_pad("video")
+        video_pad.link(hls_video_pad)
+
+        # Link audio from global audio tee
+        if hasattr(pipeline, "audio_tee"):
+            audio_tee_pad = pipeline.audio_tee.get_request_pad("src_%u")
+            audio_queue_pad = audio_queue.get_static_pad("sink")
+            audio_tee_pad.link(audio_queue_pad)
+
+            audio_pad = audio_queue.get_static_pad("src")
+            hls_audio_pad = sink.get_request_pad("audio")
+            audio_pad.link(hls_audio_pad)
+        else:
+            print("Warning: audio_tee not found in pipeline. Skipping audio for this rendition.")
+
 
 def build_pipeline():
     print(f"Using RTMP input: {RTMP_URL}")
