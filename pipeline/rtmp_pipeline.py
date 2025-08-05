@@ -168,6 +168,7 @@ def on_video_pad_added(decodebin, pad, pipeline):
         encoder.set_property("bitrate", config["bitrate"])
         encoder.set_property("speed-preset", "superfast")
         encoder.set_property("tune", "zerolatency")
+        encoder.set_property("key-int-max", config["framerate"] * 2)  # 30 * 2 = 60
 
         # HLS sink settings
         sink.set_property("playlist-location", f"{OUTPUT_DIR}/{res}/{res}.m3u8")
