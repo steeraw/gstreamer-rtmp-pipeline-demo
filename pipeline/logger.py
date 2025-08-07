@@ -2,8 +2,10 @@ import time
 import json
 from multiprocessing import Queue
 from threading import Thread
+import os
 
-LOG_FILE = "/app/output/metrics.log"
+OUTPUT_DIR = os.getenv("OUTPUT_DIR", "/app/output")
+LOG_FILE = f"{OUTPUT_DIR}/metrics.log"
 FLUSH_INTERVAL = 0.5  # seconds
 
 class Logger:
@@ -48,7 +50,7 @@ class Logger:
                         else:
                             result[metric_name] = values
 
-                    path = f"/app/output/metrics_{rendition}.log"
+                    path = f"{OUTPUT_DIR}/metrics_{rendition}.log"
                     with open(path, "a") as f:
                         f.write(json.dumps(result) + "\n")
 
