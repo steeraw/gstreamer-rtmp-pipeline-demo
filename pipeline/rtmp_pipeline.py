@@ -1,6 +1,9 @@
 import os
 import gi
 import shutil
+from multiprocessing import Queue
+import time
+from logger import Logger
 
 gi.require_version('Gst', '1.0')
 from gi.repository import Gst
@@ -9,6 +12,9 @@ from gi.repository import Gst
 os.environ["GST_DEBUG"] = "3"
 
 Gst.init(None)
+
+telemetry_queue = Queue()
+buffer_latency_data = {}  # key: pts - value: {rendition: timestamp}
 
 RTMP_URL = os.getenv("RTMP_INPUT", "rtmp://rtmp_server:1935/live/stream")
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", "/app/output")
@@ -51,6 +57,57 @@ def clear_output():
         os.makedirs(os.path.join(OUTPUT_DIR, res), exist_ok=True)
     generate_master_playlist()
     print(f"Output directory cleared and master playlist generated at {OUTPUT_DIR}/master.m3u8")
+
+
+def make_transcode_probe(rendition):
+    def probe(pad, info):
+        buf = info.get_buffer()
+        if not buf:
+            return Gst.PadProbeReturn.OK
+        buf_id = id(buf)
+        now = time.time()
+        buffer_latency_data[buf_id] = {"transcode": now, "rendition": rendition}
+        return Gst.PadProbeReturn.OK
+    return probe
+
+def make_post_encode_probe(rendition):
+    def probe(pad, info):
+        buf = info.get_buffer()
+        if not buf:
+            return Gst.PadProbeReturn.OK
+        buf_id = id(buf)
+        now = time.time()
+        if buf_id in buffer_latency_data:
+            transcode_time = buffer_latency_data[buf_id].get("transcode")
+            if transcode_time:
+                latency = (now - transcode_time) * 1000
+                buffer_latency_data[buf_id]["latency_transcode_ms"] = latency
+            buffer_latency_data[buf_id]["post_encode"] = now
+        return Gst.PadProbeReturn.OK
+    return probe
+
+def make_package_probe(rendition, encoder):
+    def probe(pad, info):
+        buf = info.get_buffer()
+        if not buf:
+            return Gst.PadProbeReturn.OK
+        buf_id = id(buf)
+        now = time.time()
+        if buf_id in buffer_latency_data:
+            post_encode_time = buffer_latency_data[buf_id].get("post_encode")
+            latency_transcode = buffer_latency_data[buf_id].get("latency_transcode_ms")
+            if post_encode_time:
+                latency_package = (now - post_encode_time) * 1000
+                telemetry_queue.put({
+                    "rendition": rendition,
+                    "latency_transcode_ms": round(latency_transcode, 2) if latency_transcode else None,
+                    "latency_package_ms": round(latency_package, 2),
+                    "timestamp": now
+                })
+            del buffer_latency_data[buf_id]
+        return Gst.PadProbeReturn.OK
+    return probe
+
 
 def on_audio_pad_added(decodebin, pad, pipeline):
     print(f"audio decodebin pad-added: {pad.query_caps(None).to_string()}")
@@ -96,7 +153,6 @@ def on_audio_pad_added(decodebin, pad, pipeline):
 
     # Store tee for later use in on_video_pad_added
     pipeline.audio_tee = tee
-
 
 
 def on_flv_pad_added(demux, pad, pipeline):
@@ -151,10 +207,15 @@ def on_video_pad_added(decodebin, pad, pipeline):
         scale = Gst.ElementFactory.make("videoscale", None)
         capsfilter = Gst.ElementFactory.make("capsfilter", None)
         encoder = Gst.ElementFactory.make("x264enc", None)
+        tee_postenc = Gst.ElementFactory.make("tee", f"postenc-tee-{res}")
+        fps_queue = Gst.ElementFactory.make("queue", f"fps-queue-{res}")
+        fpssink = Gst.ElementFactory.make("fpsdisplaysink", f"fpssink-{res}")
+        fakesink = Gst.ElementFactory.make("fakesink", f"fakesink-{res}-{time.time()}")
+        hls_queue = Gst.ElementFactory.make("queue", f"hls-queue-{res}")
         sink = Gst.ElementFactory.make("hlssink2", f"hls-sink-video-{res}")
         audio_queue = Gst.ElementFactory.make("queue", f"audio-queue-{res}")
 
-        if not all([q, videoconvert, scale, capsfilter, encoder, sink, audio_queue]):
+        if not all([q, videoconvert, scale, capsfilter, encoder, tee_postenc, fps_queue, fpssink, fakesink, hls_queue, sink, audio_queue]):
             print(f"Failed to create some elements for {res}")
             return
 
@@ -168,7 +229,25 @@ def on_video_pad_added(decodebin, pad, pipeline):
         encoder.set_property("bitrate", config["bitrate"])
         encoder.set_property("speed-preset", "superfast")
         encoder.set_property("tune", "zerolatency")
-        encoder.set_property("key-int-max", config["framerate"] * 2)  # 30 * 2 = 60
+        encoder.set_property("key-int-max", config["framerate"] * 2)
+
+        # fpsdisplaysink settings
+        fpssink.set_property("text-overlay", False)
+        fpssink.set_property("signal-fps-measurements", True)
+        fpssink.set_property("video-sink", fakesink)
+
+        def make_fps_callback(rendition):
+            def on_fps_measurement(sink, fps, droprate, avgfps):
+                telemetry_queue.put({
+                    "rendition": rendition,
+                    "fps": round(fps, 2),
+                    "droprate": round(droprate, 2),
+                    "avgfps": round(avgfps, 2),
+                    "timestamp": time.time()
+                })
+            return on_fps_measurement
+
+        fpssink.connect("fps-measurements", make_fps_callback(res))
 
         # HLS sink settings
         sink.set_property("playlist-location", f"{OUTPUT_DIR}/{res}/{res}.m3u8")
@@ -177,18 +256,13 @@ def on_video_pad_added(decodebin, pad, pipeline):
         sink.set_property("max-files", 5)
 
         # Add elements to pipeline
-        for el in [q, videoconvert, scale, capsfilter, encoder, sink, audio_queue]:
-            if not el:
-                print(f"Failed to create element for {res}")
-                return
-            pipeline.add(el)
+        for el in [q, videoconvert, scale, capsfilter, encoder, tee_postenc, fps_queue, fpssink, fakesink, hls_queue, sink, audio_queue]:
+            if not el.get_parent():  # Avoid AddError if already in pipeline
+                pipeline.add(el)
             el.sync_state_with_parent()
 
-        # Link video part
+        # Link video path: decodebin - tee - q - convert - scale - caps - encoder
         tee_pad = tee.get_request_pad("src_%u")
-        if not tee_pad:
-            print("Failed to get tee pad")
-            continue
         q_pad = q.get_static_pad("sink")
         tee_pad.link(q_pad)
 
@@ -197,10 +271,33 @@ def on_video_pad_added(decodebin, pad, pipeline):
         scale.link(capsfilter)
         capsfilter.link(encoder)
 
-        # Explicitly request and link pads for hlssink2
-        video_pad = encoder.get_static_pad("src")
-        hls_video_pad = sink.get_request_pad("video")
-        video_pad.link(hls_video_pad)
+        # Probes
+        encoder.get_static_pad("sink").add_probe(
+            Gst.PadProbeType.BUFFER, make_transcode_probe(res)
+        )
+        encoder.get_static_pad("src").add_probe(
+            Gst.PadProbeType.BUFFER, make_post_encode_probe(res)
+        )
+
+        # encoder - tee_postenc
+        encoder.link(tee_postenc)
+
+        # tee_postenc branch 1: - fps - fakesink
+        tee_fps_pad = tee_postenc.get_request_pad("src_%u")
+        fps_q_pad = fps_queue.get_static_pad("sink")
+        tee_fps_pad.link(fps_q_pad)
+        fps_queue.link(fpssink)
+        fpssink.link(fakesink)
+
+        # tee_postenc branch 2: - hls - hlssink2
+        tee_hls_pad = tee_postenc.get_request_pad("src_%u")
+        hls_q_pad = hls_queue.get_static_pad("sink")
+        tee_hls_pad.link(hls_q_pad)
+        hls_queue.link(sink)
+
+        hls_q_pad.add_probe(
+            Gst.PadProbeType.BUFFER, make_package_probe(res, encoder)
+        )
 
         # Link audio from global audio tee
         if hasattr(pipeline, "audio_tee"):
@@ -235,6 +332,10 @@ def build_pipeline():
 def run():
     print("Starting main()")
     clear_output()
+
+    logger = Logger(telemetry_queue)
+    logger_thread = logger.start()
+
     pipeline = build_pipeline()
 
     pipeline.set_state(Gst.State.PLAYING)
